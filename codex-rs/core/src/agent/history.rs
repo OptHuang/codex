@@ -7,6 +7,8 @@ use crate::config::Config;
 use crate::context::BaseInstructionsFragment;
 use crate::context::ContextualUserFragment;
 use crate::context::CostBudgetReminder;
+use crate::context::EconomicContextIntro;
+use crate::context::EconomicContextReminder;
 use crate::context::CurrentTimeReminder;
 use crate::context::CurrentTimeUnavailable;
 use crate::context::DeveloperInstructions;
@@ -333,6 +335,8 @@ fn retain_forked_developer_message(item: &mut ResponseItem, usage_hint_texts: &[
             || MultiAgentModeInstructions::matches_text(text)
             || CurrentTimeReminder::matches_text(text)
             || CostBudgetReminder::matches_text(text)
+            || EconomicContextIntro::matches_text(text)
+            || EconomicContextReminder::matches_text(text)
             || CurrentTimeUnavailable::matches_text(text)
             || usage_hint_texts
                 .iter()

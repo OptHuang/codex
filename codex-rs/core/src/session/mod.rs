@@ -305,6 +305,7 @@ mod realtime_history;
 mod retained_context;
 mod review;
 mod rollout_budget;
+mod economic_context;
 mod rollout_reconstruction;
 mod sampling_interrupt;
 mod worker_stop;
@@ -6684,6 +6685,11 @@ impl Session {
                     settings.telemetry(&turn_context.session_telemetry),
                     token_usage,
                 );
+            }
+            if let Some(econ_cfg) = turn_context.config.economic_context.as_ref() {
+                let model = settings.selected_collaboration_mode().model();
+                let mut state = self.state.lock().await;
+                state.economic_context.record_usage(econ_cfg, model, token_usage);
             }
             token_info
         } else {

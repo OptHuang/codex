@@ -724,6 +724,12 @@ pub(crate) async fn run_turn(
             &window_id,
         )
         .await;
+        super::economic_context::maybe_record_economic_context(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            &window_id,
+        )
+        .await;
 
         // Capture once so context, advertised tools, and tool calls share one request view.
         let step_context = match (input_step, next_step_context.take()) {

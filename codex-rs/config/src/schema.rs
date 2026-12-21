@@ -148,6 +148,15 @@ pub fn features_schema(schema_gen: &mut SchemaGenerator) -> Schema {
             );
             continue;
         }
+        if feature.id == codex_features::Feature::EconomicContext {
+            validation.properties.insert(
+                feature.key.to_string(),
+                schema_gen.subschema_for::<codex_features::FeatureToml<
+                    codex_features::EconomicContextConfigToml,
+                >>(),
+            );
+            continue;
+        }
         if feature.id == codex_features::Feature::CurrentTimeReminder {
             validation.properties.insert(
                 feature.key.to_string(),

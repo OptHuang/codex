@@ -25,6 +25,9 @@ pub use feature_configs::ContextManagementConfigToml;
 pub use feature_configs::CurrentTimeReminderConfigToml;
 pub use feature_configs::CurrentTimeReminderDeliveryMode;
 pub use feature_configs::CurrentTimeSource;
+pub use feature_configs::EconomicContextConfigToml;
+pub use feature_configs::EconomicCostBasis;
+pub use feature_configs::EconomicRewardFraming;
 pub use feature_configs::GuardianElasticSectionConfigToml;
 pub use feature_configs::GuardianV2ConfigToml;
 pub use feature_configs::GuardianV2ReviewScopeConfigToml;
@@ -557,6 +560,8 @@ pub enum Feature {
     ContextManagement,
     /// Track and report a shared token budget across a session's agent threads.
     RolloutBudget,
+    /// Expose soft cache- and tier-aware USD economic context and quota-triggered reminders (MBC).
+    EconomicContext,
     /// Append trusted response configuration items when the selected reasoning effort changes.
     ReasoningEffortOverride,
     /// Enable Dot conversations in the terminal interface.
@@ -1110,6 +1115,8 @@ pub struct FeaturesToml {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_budget: Option<FeatureToml<RolloutBudgetConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub economic_context: Option<FeatureToml<EconomicContextConfigToml>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_time_reminder: Option<FeatureToml<CurrentTimeReminderConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_message_to_user_async: Option<FeatureToml<SendMessageToUserAsyncConfigToml>>,
@@ -1196,6 +1203,13 @@ impl FeaturesToml {
         }
         if let Some(enabled) = self.rollout_budget.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::RolloutBudget.key().to_string(), enabled);
+        }
+        if let Some(enabled) = self
+            .economic_context
+            .as_ref()
+            .and_then(FeatureToml::enabled)
+        {
+            entries.insert(Feature::EconomicContext.key().to_string(), enabled);
         }
         if let Some(enabled) = self
             .current_time_reminder
@@ -2847,6 +2861,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::RolloutBudget,
         audience: Audience::General,
         key: "rollout_budget",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::EconomicContext,
+        audience: Audience::General,
+        key: "economic_context",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

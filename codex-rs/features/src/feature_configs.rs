@@ -615,6 +615,89 @@ impl FeatureConfig for RolloutBudgetConfigToml {
     }
 }
 
+/// Accounting rule used for per-call USD reminders in `[features.economic_context]`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EconomicCostBasis {
+    /// Deterministic prefix-cache accounting: cached tokens = min(prev_prompt, curr_prompt).
+    #[default]
+    IdealCache,
+    /// Provider-reported cache-read / uncached token split.
+    Billed,
+}
+
+/// Optional net-value goal framing appended to the upfront economic context.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EconomicRewardFraming {
+    #[default]
+    Task,
+    Answer,
+    Graded,
+    None,
+}
+
+/// Configuration for Metareasoning Budget Context (MBC) and quota-aware soft economic grounding.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EconomicContextConfigToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional soft session budget in USD (never hard-stops the turn).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "positive_budget_limit_schema")]
+    pub budget_usd: Option<f64>,
+    /// Optional USD price per 1M output tokens (overrides built-in price table).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub output_usd_per_1m: Option<f64>,
+    /// Optional USD price per 1M cached input tokens (overrides built-in price table).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub cached_input_usd_per_1m: Option<f64>,
+    /// Optional USD price per 1M new/uncached input tokens (overrides built-in price table).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub new_input_usd_per_1m: Option<f64>,
+    /// Optional prompt length threshold above which long-context multipliers apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub tier_threshold_tokens: Option<i64>,
+    /// Input/cache multiplier above `tier_threshold_tokens` (defaults to 1.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1.0))]
+    pub tier_input_multiplier: Option<f64>,
+    /// Output multiplier above `tier_threshold_tokens` (defaults to 1.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1.0))]
+    pub tier_output_multiplier: Option<f64>,
+    /// Cost basis for live per-call reminders: `ideal_cache` (default) or `billed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_basis: Option<EconomicCostBasis>,
+    /// Displayed price multiplier alpha (> 0, defaults to 1.0) for continuous cost-sensitivity control.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "positive_budget_limit_schema")]
+    pub price_scale: Option<f64>,
+    /// Task-value objective framing shown with the budget: `task` (default), `answer`, `graded`, or `none`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reward_framing: Option<EconomicRewardFraming>,
+    /// Automatically activate soft economic grounding when any account rate-limit window
+    /// (5h primary, weekly secondary, or spend-control limit) drops at or below this
+    /// remaining percentage (0 < pct <= 100). Defaults to 20.0 when `budget_usd` is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub auto_trigger_below_remaining_percent: Option<f64>,
+    /// Emit a live usage reminder after each completed model call once active (defaults to true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remind_every_call: Option<bool>,
+}
+
+impl FeatureConfig for EconomicContextConfigToml {
+    fn enabled(&self) -> Option<bool> {
+        self.enabled
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CurrentTimeSource {

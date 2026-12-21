@@ -1295,6 +1295,7 @@ pub struct Config {
     pub token_budget_startup_config: Option<TokenBudgetStartupConfig>,
     /// Shared token budget for the root thread and its sub-agents.
     pub rollout_budget: Option<RolloutBudgetConfig>,
+    pub economic_context: Option<EconomicContextConfig>,
     /// Current-time reminder and clock tool configuration, when enabled.
     pub current_time_reminder: Option<CurrentTimeReminderConfig>,
     /// How the sleep tool is selected when its feature gate is enabled.
@@ -1511,6 +1512,22 @@ pub struct RolloutBudgetConfig {
     pub reminder_at_remaining_tokens: Vec<i64>,
     pub sampling_token_weight: f64,
     pub prefill_token_weight: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EconomicContextConfig {
+    pub budget_usd: Option<f64>,
+    pub output_usd_per_1m: Option<f64>,
+    pub cached_input_usd_per_1m: Option<f64>,
+    pub new_input_usd_per_1m: Option<f64>,
+    pub tier_threshold_tokens: Option<i64>,
+    pub tier_input_multiplier: Option<f64>,
+    pub tier_output_multiplier: Option<f64>,
+    pub cost_basis: codex_features::EconomicCostBasis,
+    pub price_scale: f64,
+    pub reward_framing: codex_features::EconomicRewardFraming,
+    pub auto_trigger_below_remaining_percent: Option<f64>,
+    pub remind_every_call: bool,
 }
 
 /// An integer threshold is reached when the actual fractional balance is at
@@ -3338,6 +3355,103 @@ fn resolve_rollout_budget_config(
     }))
 }
 
+fn resolve_economic_context_config(
+    config_toml: &ConfigToml,
+    features: &ManagedFeatures,
+) -> std::io::Result<Option<EconomicContextConfig>> {
+    if !features.enabled(Feature::EconomicContext) {
+        return Ok(None);
+    }
+    let raw = match config_toml
+        .features
+        .as_ref()
+        .and_then(|f| f.economic_context.as_ref())
+    {
+        Some(FeatureToml::Config(cfg)) => cfg.clone(),
+        _ => codex_features::EconomicContextConfigToml::default(),
+    };
+
+    if let Some(budget) = raw.budget_usd
+        && (!budget.is_finite() || budget <= 0.0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "features.economic_context.budget_usd must be finite and positive",
+        ));
+    }
+    for (field, val) in [
+        ("output_usd_per_1m", raw.output_usd_per_1m),
+        ("cached_input_usd_per_1m", raw.cached_input_usd_per_1m),
+        ("new_input_usd_per_1m", raw.new_input_usd_per_1m),
+    ] {
+        if let Some(v) = val
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("features.economic_context.{field} must be finite and non-negative"),
+            ));
+        }
+    }
+    if let Some(threshold) = raw.tier_threshold_tokens
+        && threshold <= 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "features.economic_context.tier_threshold_tokens must be positive",
+        ));
+    }
+    for (field, val) in [
+        ("tier_input_multiplier", raw.tier_input_multiplier),
+        ("tier_output_multiplier", raw.tier_output_multiplier),
+    ] {
+        if let Some(v) = val
+            && (!v.is_finite() || v < 1.0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("features.economic_context.{field} must be finite and >= 1.0"),
+            ));
+        }
+    }
+    let price_scale = raw.price_scale.unwrap_or(1.0);
+    if !price_scale.is_finite() || price_scale <= 0.0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "features.economic_context.price_scale must be finite and positive",
+        ));
+    }
+    // When budget_usd is omitted, default to Scheme C quota-triggered mode (<= 20% remaining).
+    let auto_trigger_below_remaining_percent = match raw.auto_trigger_below_remaining_percent {
+        Some(pct) => {
+            if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "features.economic_context.auto_trigger_below_remaining_percent must be in (0, 100]",
+                ));
+            }
+            Some(pct)
+        }
+        None if raw.budget_usd.is_none() => Some(20.0),
+        None => None,
+    };
+
+    Ok(Some(EconomicContextConfig {
+        budget_usd: raw.budget_usd,
+        output_usd_per_1m: raw.output_usd_per_1m,
+        cached_input_usd_per_1m: raw.cached_input_usd_per_1m,
+        new_input_usd_per_1m: raw.new_input_usd_per_1m,
+        tier_threshold_tokens: raw.tier_threshold_tokens,
+        tier_input_multiplier: raw.tier_input_multiplier,
+        tier_output_multiplier: raw.tier_output_multiplier,
+        cost_basis: raw.cost_basis.unwrap_or_default(),
+        price_scale,
+        reward_framing: raw.reward_framing.unwrap_or_default(),
+        auto_trigger_below_remaining_percent,
+        remind_every_call: raw.remind_every_call.unwrap_or(true),
+    }))
+}
+
 fn resolve_current_time_reminder_config(
     config_toml: &ConfigToml,
     features: &ManagedFeatures,
@@ -4390,6 +4504,7 @@ impl Config {
         let multi_agent_v2 = resolve_multi_agent_v2_config(&cfg);
         let token_budget = resolve_token_budget_config(&cfg, &features)?;
         let rollout_budget = resolve_rollout_budget_config(&cfg, &features)?;
+        let economic_context = resolve_economic_context_config(&cfg, &features)?;
         let current_time_reminder = resolve_current_time_reminder_config(&cfg, &features)?;
         let sleep_tool_mode = cfg
             .features
@@ -5211,6 +5326,7 @@ impl Config {
             token_budget,
             token_budget_startup_config: None,
             rollout_budget,
+            economic_context,
             current_time_reminder,
             sleep_tool_mode,
             runtime_auth_mode,

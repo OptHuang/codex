@@ -617,6 +617,48 @@ async fn load_config_rejects_invalid_rollout_budget_limits() -> std::io::Result<
 }
 
 #[tokio::test]
+async fn load_config_resolves_economic_context_explicit_and_scheme_c_defaults() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"
+[features.economic_context]
+enabled = true
+budget_usd = 2.5
+price_scale = 3.0
+auto_trigger_below_remaining_percent = 15.0
+"#,
+    )?;
+    let cfg = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .build()
+        .await?;
+    let econ = cfg.economic_context.expect("economic_context should be enabled");
+    assert_eq!(econ.budget_usd, Some(2.5));
+    assert_eq!(econ.price_scale, 3.0);
+    assert_eq!(econ.auto_trigger_below_remaining_percent, Some(15.0));
+    assert!(econ.remind_every_call);
+
+    // Scheme C zero-config default: enabling economic_context without budget_usd defaults to <= 20% quota trigger
+    let codex_home2 = TempDir::new()?;
+    std::fs::write(
+        codex_home2.path().join("config.toml"),
+        r#"
+[features]
+economic_context = true
+"#,
+    )?;
+    let cfg2 = ConfigBuilder::default()
+        .codex_home(codex_home2.path().to_path_buf())
+        .build()
+        .await?;
+    let econ2 = cfg2.economic_context.expect("scheme C default should be enabled");
+    assert_eq!(econ2.budget_usd, None);
+    assert_eq!(econ2.auto_trigger_below_remaining_percent, Some(20.0));
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_current_time_reminder() -> std::io::Result<()> {
     for (config_toml, expected) in [
         (
