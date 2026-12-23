@@ -6689,7 +6689,16 @@ impl Session {
             if let Some(econ_cfg) = turn_context.config.economic_context.as_ref() {
                 let model = settings.selected_collaboration_mode().model();
                 let mut state = self.state.lock().await;
-                state.economic_context.record_usage(econ_cfg, model, token_usage);
+                match context {
+                    TokenUsageContext::Sampling { .. } => {
+                        state.economic_context.record_usage(econ_cfg, model, token_usage);
+                    }
+                    TokenUsageContext::SpendingOnly => {
+                        state
+                            .economic_context
+                            .record_spending_only_usage(econ_cfg, model, token_usage);
+                    }
+                }
             }
             token_info
         } else {

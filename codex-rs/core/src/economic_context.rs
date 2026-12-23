@@ -329,13 +329,14 @@ pub(crate) struct EconomicContextState {
     display_total_cost_usd: f64,
     true_ideal_total_cost_usd: f64,
     last_call: Option<RecordedEconomicCall>,
+    current_window_id: Option<String>,
     intro_delivered_window_id: Option<String>,
     last_reminded_call_index: usize,
     quota_triggered: bool,
 }
 
 impl EconomicContextState {
-    /// Record one completed model call's token usage and update USD accounting.
+    /// Record one completed main-loop model call's token usage and update USD accounting.
     pub(crate) fn record_usage(
         &mut self,
         cfg: &EconomicContextConfig,
@@ -399,6 +400,49 @@ impl EconomicContextState {
         });
     }
 
+    /// Record an auxiliary spending-only call (such as context compaction summarization).
+    ///
+    /// Adds its USD expenditure to the cumulative session totals without touching the main
+    /// conversation's prefix-cache length (`prev_prompt_tokens`), `calls` counter, or emitting
+    /// a spurious per-call usage reminder.
+    pub(crate) fn record_spending_only_usage(
+        &mut self,
+        cfg: &EconomicContextConfig,
+        model: &str,
+        usage: &TokenUsage,
+    ) {
+        let prompt_tokens = usage.input_tokens.max(0);
+        let output_tokens = usage.output_tokens.max(0);
+        if prompt_tokens == 0 && output_tokens == 0 {
+            return;
+        }
+
+        let Some(true_price) = resolve_model_price(model, cfg) else {
+            return;
+        };
+
+        // Auxiliary calls (e.g. compaction) do not extend the main conversation prefix.
+        let (t_pc, t_pn, t_po) = true_price.unit_prices(prompt_tokens);
+        let billed_cached = usage.cached_input().min(prompt_tokens);
+        let billed_new = (prompt_tokens - billed_cached).max(0);
+        let true_ideal_call = (t_pn * prompt_tokens as f64 + t_po * output_tokens as f64) / 1_000_000.0;
+        self.true_ideal_total_cost_usd += true_ideal_call;
+
+        let shown_price = true_price.scaled(cfg.price_scale);
+        let (d_pc, d_pn, d_po) = shown_price.unit_prices(prompt_tokens);
+        let (disp_cached, disp_new) = match cfg.cost_basis {
+            EconomicCostBasis::IdealCache => (0, prompt_tokens),
+            EconomicCostBasis::Billed => (billed_cached, billed_new),
+        };
+        let disp_call =
+            (d_pc * disp_cached as f64 + d_pn * disp_new as f64 + d_po * output_tokens as f64)
+                / 1_000_000.0;
+        self.display_total_cost_usd += disp_call;
+
+        // Keep unused variable warning silent if ideal basis drops t_pc
+        let _ = t_pc;
+    }
+
     /// Compute any upfront intro and/or post-call usage reminder due before the next model call.
     pub(crate) fn next_fragments(
         &mut self,
@@ -408,6 +452,16 @@ impl EconomicContextState {
         rate_limits: Option<&RateLimitSnapshot>,
         now_unix_secs: i64,
     ) -> PendingEconomicFragments {
+        // Reset ideal-cache prefix tracking whenever the context window rotates (e.g. compaction),
+        // even while Scheme C is still dormant, so the first post-compaction call is not falsely
+        // credited as 100% cached against the discarded pre-compaction prompt length.
+        if self.current_window_id.as_deref() != Some(window_id) {
+            if self.current_window_id.is_some() {
+                self.prev_prompt_tokens = 0;
+            }
+            self.current_window_id = Some(window_id.to_string());
+        }
+
         let quota = rate_limits.and_then(|snap| {
             evaluate_account_quota(
                 snap,
@@ -434,12 +488,17 @@ impl EconomicContextState {
             self.intro_delivered_window_id = Some(window_id.to_string());
         }
 
-        // Deliver at most one reminder per newly completed call.
+        // Deliver at most one reminder per newly completed main-loop call.
         if cfg.remind_every_call
             && let Some(last) = self.last_call.as_ref()
             && last.call_index > self.last_reminded_call_index
         {
-            out.reminder = Some(render_reminder(cfg, last, quota.as_ref()));
+            out.reminder = Some(render_reminder(
+                cfg,
+                last,
+                self.display_total_cost_usd,
+                quota.as_ref(),
+            ));
             self.last_reminded_call_index = last.call_index;
         }
 
@@ -521,6 +580,7 @@ fn render_intro(
 fn render_reminder(
     cfg: &EconomicContextConfig,
     last: &RecordedEconomicCall,
+    session_display_total_cost_usd: f64,
     quota: Option<&AccountQuotaSummary>,
 ) -> String {
     let mut lines = Vec::new();
@@ -530,11 +590,12 @@ fn render_reminder(
         format_int(last.output_tokens),
     ));
 
-    if let (Some((pc, pn, po)), Some(call_cost), Some(total_cost)) = (
+    if let (Some((pc, pn, po)), Some(call_cost), Some(_)) = (
         last.unit_prices,
         last.display_call_cost_usd,
         last.display_total_cost_usd,
     ) {
+        let total_cost = session_display_total_cost_usd;
         lines.push(format!(
             "That call cost {call_cost:.4} USD (prompt {} tokens: {} cached at {}, {} new at {}; output at {}). Total so far: {total_cost:.4} USD over {} calls.",
             format_int(last.prompt_tokens),
@@ -801,5 +862,127 @@ mod tests {
         // True ideal cost = (10k*0.30 + 1k*1.20)/1e6 = 0.0042 USD; displayed = 0.0420 USD
         assert!((last.true_ideal_total_cost_usd.unwrap() - 0.0042).abs() < 1e-9);
         assert!((last.display_total_cost_usd.unwrap() - 0.0420).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compaction_spending_only_preserves_call_index_and_window_rotation_resets_cache_prefix() {
+        let cfg = sample_cfg(Some(5.0), None);
+        let mut st = EconomicContextState::default();
+
+        // Turn 1 in window w1: intro delivered
+        let f1 = st.next_fragments(&cfg, "gpt-6.1-sol", "w1", None, 1_700_000_000);
+        assert!(f1.intro.is_some());
+        assert!(f1.reminder.is_none());
+
+        // Main call 1: 180K new input @ 2.0 + 10K output @ 10.0 = 0.36 + 0.10 = 0.46 USD
+        st.record_usage(
+            &cfg,
+            "gpt-6.1-sol",
+            &TokenUsage {
+                input_tokens: 180_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 10_000,
+                reasoning_output_tokens: 0,
+                total_tokens: 190_000,
+                codex_rollout_budget_units: None,
+            },
+        );
+        let f2 = st.next_fragments(&cfg, "gpt-6.1-sol", "w1", None, 1_700_000_010);
+        assert!(f2.intro.is_none());
+        assert!(f2.reminder.as_deref().unwrap().contains("0.4600 USD"));
+
+        // Compaction auxiliary SpendingOnly call: 50K prompt @ 2.0 + 2K output @ 10.0 = 0.10 + 0.02 = 0.12 USD
+        // Must NOT increment main call counter, emit a reminder, or corrupt prev_prompt_tokens!
+        st.record_spending_only_usage(
+            &cfg,
+            "gpt-6.1-sol",
+            &TokenUsage {
+                input_tokens: 50_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 2_000,
+                reasoning_output_tokens: 0,
+                total_tokens: 52_000,
+                codex_rollout_budget_units: None,
+            },
+        );
+        // Compaction rotates window w1 -> w2: intro re-delivered, no spurious reminder for compaction call,
+        // and prev_prompt_tokens MUST reset to 0!
+        let f3 = st.next_fragments(&cfg, "gpt-6.1-sol", "w2", None, 1_700_000_020);
+        assert!(f3.intro.is_some());
+        assert!(f3.reminder.is_none());
+
+        // First post-compaction main call has 30K prompt (far smaller than old 180K).
+        // With reset prev_prompt_tokens=0, all 30K must be billed as NEW input (0 cached), NOT 30K cached!
+        // Cost = (30K * 2.0 + 2K * 10.0)/1e6 = 0.06 + 0.02 = 0.08 USD.
+        // Cumulative total = 0.46 (call 1) + 0.12 (compaction) + 0.08 (call 2) = 0.66 USD.
+        st.record_usage(
+            &cfg,
+            "gpt-6.1-sol",
+            &TokenUsage {
+                input_tokens: 30_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 2_000,
+                reasoning_output_tokens: 0,
+                total_tokens: 32_000,
+                codex_rollout_budget_units: None,
+            },
+        );
+        let f4 = st.next_fragments(&cfg, "gpt-6.1-sol", "w2", None, 1_700_000_030);
+        assert!(f4.intro.is_none());
+        let rem = f4.reminder.as_deref().unwrap();
+        assert!(rem.contains("Usage note (call 2):"));
+        assert!(rem.contains("0 cached at 0.1, 30,000 new at 2"));
+        assert!(rem.contains("That call cost 0.0800 USD"));
+        assert!(rem.contains("Total so far: 0.6600 USD over 2 calls."));
+        assert!(rem.contains("Remaining budget: 4.3400 of 5.0000 USD."));
+    }
+
+    #[test]
+    fn dormant_scheme_c_window_rotation_resets_cache_prefix_before_activation() {
+        let cfg = sample_cfg(None, Some(20.0));
+        let mut st = EconomicContextState::default();
+        let healthy = snapshot_with_used(40.0, 20.0);
+
+        // Dormant call in w1 sets prev_prompt_tokens = 150K
+        let _ = st.next_fragments(&cfg, "gpt-6.1-sol", "w1", Some(&healthy), 1_700_000_000);
+        st.record_usage(
+            &cfg,
+            "gpt-6.1-sol",
+            &TokenUsage {
+                input_tokens: 150_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 1_000,
+                reasoning_output_tokens: 0,
+                total_tokens: 151_000,
+                codex_rollout_budget_units: None,
+            },
+        );
+
+        // Compaction happens while still dormant -> w1 switches to w2
+        let f_comp = st.next_fragments(&cfg, "gpt-6.1-sol", "w2", Some(&healthy), 1_700_000_010);
+        assert!(f_comp.intro.is_none());
+        assert!(f_comp.reminder.is_none());
+
+        // Post-compaction call of 20K prompt must have 0 cached (not 20K cached)
+        st.record_usage(
+            &cfg,
+            "gpt-6.1-sol",
+            &TokenUsage {
+                input_tokens: 20_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 1_000,
+                reasoning_output_tokens: 0,
+                total_tokens: 21_000,
+                codex_rollout_budget_units: None,
+            },
+        );
+        let last = st.last_call.as_ref().unwrap();
+        assert_eq!(last.cached_tokens, 0);
+        assert_eq!(last.new_tokens, 20_000);
     }
 }
